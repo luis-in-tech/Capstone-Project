@@ -535,6 +535,8 @@ export function Orders() {
   const [isSavingEditOrder, setIsSavingEditOrder] = useState(false);
   const [editAddSearch, setEditAddSearch] = useState('');
   const [isAddDropdownOpen, setIsAddDropdownOpen] = useState(false);
+  const [editDiscountType, setEditDiscountType] = useState<'percent' | 'amount'>('percent');
+  const [editDiscountValue, setEditDiscountValue] = useState('');
 
   // Admin OR / Delivery Receipt Template State
   const [isOrEditorOpen, setIsOrEditorOpen] = useState(false);
@@ -795,6 +797,63 @@ export function Orders() {
       })
       .slice(0, 50);
   }, [editingPendingOrder, isAddDropdownOpen, products, editAddSearch, editProductInventoryIndex]);
+
+  const editOrderSummary = useMemo(() => {
+    const subtotal = roundMoney(
+      editOrderItems.reduce(
+        (sum, it) => sum + roundMoney(Number(it.quantity) * Number(it.unitPrice || 0)),
+        0,
+      ),
+    );
+    const groupDiscountTotal = roundMoney(
+      (editingPendingOrder?.receiptDetails?.groupDiscounts || []).reduce(
+        (sum: number, d: { amount?: number }) => sum + (Number(d.amount) || 0),
+        0,
+      ),
+    );
+    const trimmed = editDiscountValue.trim();
+    const rawVal = trimmed === '' ? 0 : Number(trimmed);
+
+    let orderDiscountPhp = 0;
+    let valid = true;
+    let error = '';
+
+    if (!Number.isFinite(rawVal) || rawVal < 0) {
+      valid = false;
+      error = 'Discount must be a valid non-negative number.';
+    } else if (editDiscountType === 'percent') {
+      if (rawVal > 100) {
+        valid = false;
+        error = 'Percentage discount must be between 0% and 100%.';
+      } else {
+        orderDiscountPhp = roundMoney((subtotal * rawVal) / 100);
+      }
+    } else {
+      if (roundMoney(rawVal) !== rawVal) {
+        valid = false;
+        error = 'Discount amount can have at most 2 decimal places.';
+      } else {
+        orderDiscountPhp = roundMoney(rawVal);
+      }
+    }
+
+    const totalDiscount = roundMoney(groupDiscountTotal + orderDiscountPhp);
+    if (valid && totalDiscount > subtotal) {
+      valid = false;
+      error = 'Total discount cannot exceed the order subtotal.';
+    }
+
+    const total = Math.max(0, roundMoney(subtotal - totalDiscount));
+    return {
+      subtotal,
+      groupDiscountTotal,
+      orderDiscountPhp,
+      totalDiscount,
+      total,
+      valid,
+      error,
+    };
+  }, [editOrderItems, editingPendingOrder, editDiscountType, editDiscountValue]);
 
   const resolveUserName = (changedBy?: string): string => {
     if (!changedBy) return 'Staff';
@@ -1106,6 +1165,21 @@ export function Orders() {
     setEditOrderItems([]);
     setEditAddSearch('');
     setIsAddDropdownOpen(false);
+    const existingDetails = (order as ReceiptOrder).receiptDetails;
+    const existingGroupDiscountTotal = roundMoney(
+      (existingDetails?.groupDiscounts || []).reduce((sum: number, d: { amount?: number }) => sum + (Number(d.amount) || 0), 0),
+    );
+    const existingOrderDiscount =
+      existingDetails?.orderDiscount !== undefined
+        ? Number(existingDetails.orderDiscount) || 0
+        : Math.max(0, roundMoney((Number(existingDetails?.discount) || 0) - existingGroupDiscountTotal));
+    if (existingOrderDiscount > 0) {
+      setEditDiscountType('amount');
+      setEditDiscountValue(String(existingOrderDiscount));
+    } else {
+      setEditDiscountType('percent');
+      setEditDiscountValue('');
+    }
     setIsLoadingItems(true);
     try {
       const itemsSnap = await getDocs(collection(db, 'orders', order.id, 'items'));
@@ -1131,6 +1205,10 @@ export function Orders() {
         toast.error(`Invalid quantity for ${item.name}. Must be at least 1.`);
         return;
       }
+    }
+    if (!editOrderSummary.valid) {
+      toast.error(editOrderSummary.error || 'Please enter a valid discount.');
+      return;
     }
 
     setIsSavingEditOrder(true);
@@ -1260,9 +1338,10 @@ export function Orders() {
       }
 
       // 3. Recalculate order totals
-      const newSubtotal = roundMoney(editOrderItems.reduce((sum, it) => sum + roundMoney(Number(it.quantity) * Number(it.unitPrice || 0)), 0));
-      const discount = Number(editingPendingOrder.receiptDetails?.discount || 0);
-      const newTotal = Math.max(0, roundMoney(newSubtotal - discount));
+      const newSubtotal = editOrderSummary.subtotal;
+      const orderDiscount = editOrderSummary.orderDiscountPhp;
+      const discount = editOrderSummary.totalDiscount;
+      const newTotal = editOrderSummary.total;
       const newSkus = Array.from(new Set(editOrderItems.map(it => it.sku).filter(Boolean)));
 
       const updatedOrder: Partial<Order> = {
@@ -1271,7 +1350,8 @@ export function Orders() {
         receiptDetails: {
           ...(editingPendingOrder.receiptDetails || { address: '', paymentTerms: '', preparedBy: '' }),
           subtotal: newSubtotal,
-          discount
+          discount,
+          orderDiscount,
         },
         updatedAt: serverTimestamp()
       };
@@ -2431,28 +2511,91 @@ export function Orders() {
                 </div>
               )}
 
+              <div className="rounded-xl border bg-card p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor="edit-pending-discount" className="text-xs font-bold">
+                    Order Discount
+                  </Label>
+                  <span className="text-[11px] text-muted-foreground">
+                    Apply or update discount after order confirmation
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Order discount type"
+                    className="h-9 rounded-lg border border-input bg-background px-3 text-xs"
+                    value={editDiscountType}
+                    onChange={(e) => {
+                      setEditDiscountType(e.target.value as 'percent' | 'amount');
+                      setEditDiscountValue('');
+                    }}
+                  >
+                    <option value="percent">Percentage (%)</option>
+                    <option value="amount">Amount (₱)</option>
+                  </select>
+                  <Input
+                    id="edit-pending-discount"
+                    type="number"
+                    min="0"
+                    max={editDiscountType === 'percent' ? 100 : editOrderSummary.subtotal}
+                    step="0.01"
+                    className="h-9 w-36 text-xs"
+                    placeholder={editDiscountType === 'percent' ? '0' : '0.00'}
+                    value={editDiscountValue}
+                    onChange={(e) => setEditDiscountValue(e.target.value)}
+                  />
+                  {editDiscountValue.trim() !== '' && Number(editDiscountValue) > 0 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-9 px-2.5 text-xs text-muted-foreground"
+                      onClick={() => setEditDiscountValue('')}
+                    >
+                      Clear
+                    </Button>
+                  )}
+                </div>
+                {!editOrderSummary.valid && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {editOrderSummary.error}
+                  </p>
+                )}
+              </div>
+
               <div className="flex flex-col items-end gap-1 pt-2 border-t">
                 <div className="text-xs text-muted-foreground flex gap-4">
                   <span>Subtotal:</span>
                   <span className="font-semibold text-foreground">
-                    {money(roundMoney(editOrderItems.reduce((sum, it) => sum + roundMoney(Number(it.quantity) * Number(it.unitPrice || 0)), 0)))}
+                    {money(editOrderSummary.subtotal)}
                   </span>
                 </div>
-                {Number(editingPendingOrder?.receiptDetails?.discount || 0) > 0 && (
+                {editOrderSummary.groupDiscountTotal > 0 && (
                   <div className="text-xs text-muted-foreground flex gap-4">
-                    <span>Discount:</span>
+                    <span>Group Discounts:</span>
                     <span className="font-semibold text-emerald-600">
-                      -{money(Number(editingPendingOrder?.receiptDetails?.discount || 0))}
+                      -{money(editOrderSummary.groupDiscountTotal)}
+                    </span>
+                  </div>
+                )}
+                {editOrderSummary.orderDiscountPhp > 0 && (
+                  <div className="text-xs text-muted-foreground flex gap-4">
+                    <span>
+                      Order Discount
+                      {editDiscountType === 'percent' && editDiscountValue.trim() !== ''
+                        ? ` (${editDiscountValue.trim()}%)`
+                        : ''}
+                      :
+                    </span>
+                    <span className="font-semibold text-emerald-600">
+                      -{money(editOrderSummary.orderDiscountPhp)}
                     </span>
                   </div>
                 )}
                 <div className="text-sm font-bold flex gap-4 pt-1">
                   <span>New Total:</span>
                   <span className="text-base text-primary font-black">
-                    {money(Math.max(0, roundMoney(
-                      editOrderItems.reduce((sum, it) => sum + roundMoney(Number(it.quantity) * Number(it.unitPrice || 0)), 0) -
-                      Number(editingPendingOrder?.receiptDetails?.discount || 0)
-                    )))}
+                    {money(editOrderSummary.total)}
                   </span>
                 </div>
               </div>
@@ -2467,7 +2610,7 @@ export function Orders() {
                 Cancel
               </Button>
               <Button
-                disabled={isSavingEditOrder || isLoadingItems || editOrderItems.length === 0}
+                disabled={isSavingEditOrder || isLoadingItems || editOrderItems.length === 0 || !editOrderSummary.valid}
                 onClick={handleSavePendingOrderEdit}
               >
                 {isSavingEditOrder ? 'Saving...' : 'Save Order Changes'}
